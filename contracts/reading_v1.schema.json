@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ColdRoute Device Reading v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "trip_id", "seq", "observed_at", "temp_mc"],
+  "properties": {
+    "schema": { "const": 1 },
+    "trip_id": { "type": "string", "format": "uuid" },
+    "seq": { "type": "integer", "minimum": 1 },
+    "observed_at": { "type": "string", "format": "date-time" },
+    "temp_mc": { "type": "integer", "minimum": -50000, "maximum": 80000 }
+  }
+}
