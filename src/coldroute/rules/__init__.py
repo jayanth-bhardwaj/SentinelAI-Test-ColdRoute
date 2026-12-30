@@ -1,0 +1,1 @@
+"""Rules consumer worker package."""
