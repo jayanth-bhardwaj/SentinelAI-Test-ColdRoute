@@ -175,7 +175,7 @@ def dispatch_trip(
     now = now_override or db_now(session)
 
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if trip is None:
         raise ServiceError(404, "trip_not_found", "Trip not found")
@@ -281,7 +281,7 @@ def cancel_trip(
 ) -> Trip:
     now = db_now(session)
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if trip is None:
         raise ServiceError(404, "trip_not_found", "Trip not found")
@@ -327,7 +327,7 @@ def finish_trip(
 ) -> Trip:
     now = db_now(session)
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if trip is None:
         raise ServiceError(404, "trip_not_found", "Trip not found")
@@ -384,7 +384,7 @@ def complete_trip(
 ) -> Trip:
     now = db_now(session)
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if trip is None:
         raise ServiceError(404, "trip_not_found", "Trip not found")
@@ -480,7 +480,7 @@ def accept_reading(
     obs_utc = observed_at.astimezone(dt.UTC)
 
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     # Avoid disclosing whether another device owns a trip
     if trip is None or trip.device_id != device.id:
@@ -766,7 +766,7 @@ def drain_ready(
 
     # Lock order: trip -> cursor -> incident(s) by id
     trip = session.execute(
-        select(Trip).where(Trip.id == trip_id).with_for_update()
+        select(Trip).where(Trip.id == trip_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one()
 
     cursor = session.execute(
@@ -992,7 +992,7 @@ def acknowledge_incident(
 ) -> Incident:
     now = now_override or db_now(session)
     inc = session.execute(
-        select(Incident).where(Incident.id == incident_id).with_for_update()
+        select(Incident).where(Incident.id == incident_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if inc is None:
         raise ServiceError(404, "incident_not_found", "Incident not found")
@@ -1066,7 +1066,7 @@ def close_incident(
             422, "invalid_reason", "Closure reason must be 10 to 500 characters"
         )
     inc = session.execute(
-        select(Incident).where(Incident.id == incident_id).with_for_update()
+        select(Incident).where(Incident.id == incident_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if inc is None:
         raise ServiceError(404, "incident_not_found", "Incident not found")
@@ -1160,7 +1160,7 @@ def skip_gap(
         select(RuleCursor).where(RuleCursor.trip_id == trip.id).with_for_update()
     ).scalar_one()
     gap = session.execute(
-        select(Gap).where(Gap.id == gap_id).with_for_update()
+        select(Gap).where(Gap.id == gap_id).with_for_update().execution_options(populate_existing=True)
     ).scalar_one()
 
     if gap.resolved_at is not None:

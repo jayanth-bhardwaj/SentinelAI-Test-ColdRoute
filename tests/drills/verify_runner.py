@@ -458,41 +458,46 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
 
         _run_case(results, "A07", case_a07)
 
-        # A08: Two users acknowledge version 1 with different keys + replay winner
+        # A08: Two users acknowledge the same current version with different keys + replay winner
         def case_a08():
             t_ord = a04_inc_holder["ord_trip"]
             inc_id = _psql(project, f"SELECT id FROM incidents WHERE trip_id='{t_ord['id']}' AND kind='temperature' LIMIT 1")
             assert inc_id
+            inc_ver = int(_psql(project, f"SELECT version FROM incidents WHERE id='{inc_id}'"))
             key_win = f"ack-win-{uuid.uuid4().hex[:6]}"
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 f1 = pool.submit(
                     lambda: n1.client.post(
                         f"{base_url}/v1/incidents/{inc_id}/ack",
                         json={"note": "n1 claiming"},
-                        headers=n1.headers(if_match=1, idem=key_win),
+                        headers=n1.headers(if_match=inc_ver, idem=key_win),
                     )
                 )
                 f2 = pool.submit(
                     lambda: n2.client.post(
                         f"{base_url}/v1/incidents/{inc_id}/ack",
                         json={"note": "n2 claiming"},
-                        headers=n2.headers(if_match=1, idem=f"ack-lose-{uuid.uuid4().hex[:6]}"),
+                        headers=n2.headers(if_match=inc_ver, idem=f"ack-lose-{uuid.uuid4().hex[:6]}"),
                     )
                 )
                 res1, res2 = f1.result(), f2.result()
             codes = sorted((res1.status_code, res2.status_code))
             assert codes == [200, 412], f"expected [200,412], got {codes}"
-            winner_sess, winner_key = (n1, key_win) if res1.status_code == 200 else (n2, "")
-            if res1.status_code == 200:
+            winner_sess, winner_key, winner_note = (
+                (n1, key_win, "n1 claiming")
+                if res1.status_code == 200
+                else (n2, "", "n2 claiming")
+            )
+            if winner_key:
                 replay = winner_sess.client.post(
                     f"{base_url}/v1/incidents/{inc_id}/ack",
-                    json={"note": "n1 claiming"},
-                    headers=winner_sess.headers(if_match=1, idem=winner_key),
+                    json={"note": winner_note},
+                    headers=winner_sess.headers(if_match=inc_ver, idem=winner_key),
                 )
                 assert replay.status_code == 200
             ack_events = int(_psql(project, f"SELECT COUNT(*) FROM incident_events WHERE incident_id='{inc_id}' AND transition='acknowledged'"))
             assert ack_events == 1
-            return f"codes={codes}, replay=200, ack_events={ack_events}", f"inc={inc_id}"
+            return f"v{inc_ver} race -> codes={codes}, replay=200, ack_events={ack_events}", f"inc={inc_id}"
 
         _run_case(results, "A08", case_a08)
 
@@ -597,6 +602,7 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
             t = _dispatch_trip(n1, t).json()
             base = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=130)
             _psql(project, f"UPDATE trips SET started_at='{(base - dt.timedelta(seconds=10)).isoformat()}' WHERE id='{t['id']}'")
+            _psql(project, f"UPDATE devices SET last_contact_at='{(base - dt.timedelta(seconds=10)).isoformat()}' WHERE id='{t['device_id']}'")
             # Force contact age >= 60s so scheduler flags contact loss
             _wait_for(
                 lambda: int(_psql(project, f"SELECT COUNT(*) FROM incidents WHERE trip_id='{t['id']}' AND kind='contact'")) == 1,
@@ -706,12 +712,15 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
 
             # F08: Inject version-99 message on rules.v1 -> parked, valid work completes
             def case_f08():
-                park_before = int(
-                    _rabbit_exec(project, ["rabbitmqctl", "list_queues", "-q", "name", "messages"])
-                    .split("rules.parking.v1\t")[1].splitlines()[0]
-                    if "rules.parking.v1\t" in _rabbit_exec(project, ["rabbitmqctl", "list_queues", "-q", "name", "messages"])
-                    else 0
-                )
+                def _park_count() -> int:
+                    out = _rabbit_exec(project, ["rabbitmqctl", "list_queues", "-q", "name", "messages"])
+                    for line in out.splitlines():
+                        parts = line.split()
+                        if len(parts) == 2 and parts[0] == "rules.parking.v1":
+                            return int(parts[1])
+                    return 0
+
+                park_before = _park_count()
                 bad_payload = json.dumps(
                     {
                         "v": 99,
@@ -721,8 +730,14 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
                         "trace_id": "a" * 32,
                     }
                 )
-                rmq_creds = json.loads((secrets_dir / "credentials.json").read_text(encoding="utf-8"))
-                # Publish via HTTP management API inside broker container using python
+                # Publish using pika inside a one-shot relay container (no credentials on CLI)
+                pub_code = (
+                    "import os, pika; "
+                    "p=pika.URLParameters(os.environ['COLDROUTE_AMQP_URL']); "
+                    "c=pika.BlockingConnection(p); ch=c.channel(); ch.confirm_delivery(); "
+                    f"ch.basic_publish(exchange='coldroute.v1', routing_key='reading.accepted.v1', body={bad_payload!r}.encode(), mandatory=True); "
+                    "c.close()"
+                )
                 _run(
                     [
                         "docker",
@@ -731,25 +746,12 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
                         project,
                         "exec",
                         "-T",
-                        "broker",
-                        "rabbitmqadmin",
-                        "-u",
-                        "coldroute_admin",
-                        "-p",
-                        rmq_creds["rmq_admin_password"],
-                        "publish",
-                        "exchange=coldroute.v1",
-                        "routing_key=reading.accepted.v1",
-                        f"payload={bad_payload}",
+                        "relay",
+                        "python",
+                        "-c",
+                        pub_code,
                     ]
                 )
-                def _park_count() -> int:
-                    out = _rabbit_exec(project, ["rabbitmqctl", "list_queues", "-q", "name", "messages"])
-                    for line in out.splitlines():
-                        parts = line.split()
-                        if len(parts) == 2 and parts[0] == "rules.parking.v1":
-                            return int(parts[1])
-                    return 0
 
                 _wait_for(lambda: _park_count() >= park_before + 1, timeout_s=20, desc="F08 parked msg")
                 # Confirm valid work still processes cleanly
@@ -839,7 +841,9 @@ def main(argv: list[str] | None = None) -> int:
 
     report = run_all(args.project, args.gateway_port, args.mailpit_port, args.include_drills)
     if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     failed = [k for k, v in report["results"].items() if v["status"] != "Passed"]
     print(f"\nSummary: {len(report['results']) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0
