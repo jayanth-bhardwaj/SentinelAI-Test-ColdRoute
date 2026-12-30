@@ -28,7 +28,7 @@ from coldroute.storage.models import (
     User,
     WorkOutbox,
 )
-from coldroute.storage.services import record_audit
+from coldroute.storage.services import record_audit, trip_effective_contact_time
 
 logger = logging.getLogger("coldroute.scheduler")
 HEARTBEAT_FILE = Path("/tmp/heartbeat")
@@ -56,7 +56,9 @@ def check_contact_loss(
         if trip.device_id is None or trip.started_at is None:
             continue
         device = session.get(Device, trip.device_id)
-        ref_time = (device.last_contact_at if device else None) or trip.started_at
+        ref_time = trip_effective_contact_time(trip, device)
+        if ref_time is None:
+            continue
         age_s = (now - ref_time.astimezone(dt.UTC)).total_seconds()
         if age_s < settings.contact_loss_seconds:
             continue
@@ -270,11 +272,22 @@ def check_gaps(
             .first()
         )
         if not waiting_row or waiting_row[0] is None:
-            continue
-        min_ready_seq = int(waiting_row[0])
-        gap_to = min_ready_seq - 1
-        if gap_to < next_expected:
-            continue
+            # Issue 05: detect trailing gap on finishing trips when final_seq exceeds cursor.
+            if (
+                trip.state == "finishing"
+                and trip.final_seq is not None
+                and int(trip.final_seq) >= next_expected
+                and trip.finishing_at is not None
+                and trip.finishing_at.astimezone(dt.UTC) <= cutoff
+            ):
+                gap_to = int(trip.final_seq)
+            else:
+                continue
+        else:
+            min_ready_seq = int(waiting_row[0])
+            gap_to = min_ready_seq - 1
+            if gap_to < next_expected:
+                continue
         existing = session.execute(
             select(Gap).where(
                 Gap.trip_id == trip.id,

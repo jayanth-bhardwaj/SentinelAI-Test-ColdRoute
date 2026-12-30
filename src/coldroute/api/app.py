@@ -9,6 +9,7 @@ import uuid
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
 
 from coldroute.api.routes_admin import router as admin_router
 from coldroute.api.routes_auth import router as auth_router
@@ -18,8 +19,10 @@ from coldroute.api.routes_trips import router as trips_router
 from coldroute.config import get_settings
 from coldroute.logging_utils import configure_logging, log_safe
 from coldroute.storage.db import get_session_factory
+from coldroute.telemetry.events import record_http
 
 logger = logging.getLogger("coldroute.api")
+EXPECTED_MIGRATION_HEAD = "0003_fix_gauges_contact"
 
 
 def create_app() -> FastAPI:
@@ -45,7 +48,7 @@ def create_app() -> FastAPI:
                 request_id=request_id,
                 status=500,
             )
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=500,
                 content={
                     "code": "internal_error",
@@ -54,6 +57,16 @@ def create_app() -> FastAPI:
                 },
             )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        template = getattr(request.scope.get("route"), "path", None)
+        if get_settings().telemetry_enabled and template and template.startswith("/v1/"):
+            await run_in_threadpool(
+                record_http,
+                template,
+                request.method,
+                response.status_code,
+                elapsed_ms,
+                getattr(request.state, "reading_trace", uuid.uuid4().hex),
+            )
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
@@ -89,13 +102,26 @@ def create_app() -> FastAPI:
         degraded: list[str] = []
         session = get_session_factory()()
         try:
-            # Verify writable DB access + current migration revision
+            # Issue 26: verify writable primary DB + exact expected migration revision
             session.execute(text("SELECT 1")).scalar_one()
+            in_recovery = bool(session.execute(text("SELECT pg_is_in_recovery()")).scalar_one())
+            ro_setting = str(session.execute(text("SHOW transaction_read_only")).scalar_one()).lower()
+            if in_recovery or ro_setting == "on":
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": "database_readonly", "message": "Database is read-only or in recovery"},
+                )
             rev = session.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
             ).scalar_one_or_none()
-            if rev is None:
-                raise RuntimeError("No migration revision applied")
+            if rev != EXPECTED_MIGRATION_HEAD:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "migration_mismatch",
+                        "message": f"Database migration '{rev}' does not match expected head '{EXPECTED_MIGRATION_HEAD}'",
+                    },
+                )
 
             # Non-blocking degraded signals
             gauges = session.execute(
@@ -111,24 +137,37 @@ def create_app() -> FastAPI:
                     "WHERE status IN ('failed', 'uncertain')"
                 )
             ).scalar_one()
+            relay_pending_age = session.execute(
+                text(
+                    "SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(due_at)))::bigint, 0) "
+                    "FROM work_outbox WHERE published_at IS NULL"
+                )
+            ).scalar_one()
             if mail_issues and int(mail_issues) > 0:
                 degraded.append("notification_failures")
             if gauges and int(gauges["oldest_work_age_seconds"] or 0) > settings.overdue_work_seconds:
                 degraded.append("rules_delayed")
+            if relay_pending_age and int(relay_pending_age) > 60:
+                degraded.append("relay_delayed")
             if gauges and int(gauges["held_export_count"] or 0) > 0:
                 degraded.append("telemetry_held")
             return {
                 "status": "degraded" if degraded else "ready",
                 "db": "ok",
+                "writable": True,
                 "migration": rev,
                 "degraded": degraded,
                 "oldest_work_age_seconds": int(gauges["oldest_work_age_seconds"] or 0) if gauges else 0,
+                "relay_pending_age_seconds": int(relay_pending_age or 0),
                 "missing_contact_count": int(gauges["missing_contact_count"] or 0) if gauges else 0,
                 "pending_export_count": int(gauges["pending_export_count"] or 0) if gauges else 0,
                 "held_export_count": int(gauges["held_export_count"] or 0) if gauges else 0,
                 "notification_issues": int(mail_issues or 0),
                 "telemetry_enabled": settings.telemetry_enabled,
+                "worker_heartbeats": "container_local",
             }
+        except HTTPException:
+            raise
         except Exception as exc:
             log_safe(
                 logger,

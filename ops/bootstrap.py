@@ -535,6 +535,7 @@ def bootstrap(
     secrets_dir.mkdir(parents=True, exist_ok=True)
     keys_dir = secrets_dir / "telemetry_keys"
     keys_dir.mkdir(parents=True, exist_ok=True)
+    (secrets_dir / "telemetry_ca").mkdir(parents=True, exist_ok=True)
 
     secrets_file = secrets_dir / "credentials.json"
     if secrets_file.exists():

@@ -12,8 +12,9 @@ MAX_PACKET_BYTES = 16_384
 VALID_LOG_LEVELS = {"info", "warning", "error", "critical", "ok"}
 VALID_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 _TRACE_RE = re.compile(r"^[0-9a-f]{1,64}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-_SAFE_ROUTE_RE = re.compile(r"^/[A-Za-z0-9_/{}:.-]{0,120}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
+_SAFE_ROUTE_RE = re.compile(r"^/[A-Za-z0-9_/{}:.-]{0,95}$")
+_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 _SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 SERVICE_KEY_FILES = {
@@ -36,7 +37,7 @@ class TelemetryValidationError(ValueError):
 def build_safe_event(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
     """Validate and construct an allowlisted event without raw payloads or PII."""
     event_id = str(fields.get("event_id", ""))
-    if not _SAFE_ID_RE.match(event_id):
+    if not _SAFE_ID_RE.fullmatch(event_id):
         raise TelemetryValidationError("invalid_event_id")
 
     ts = fields.get("timestamp")
@@ -50,17 +51,21 @@ def build_safe_event(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
         route = str(fields.get("route", ""))
         status = fields.get("status")
         latency_ms = fields.get("latency_ms")
-        if not _TRACE_RE.match(trace_id):
+        if not _TRACE_RE.fullmatch(trace_id):
             raise TelemetryValidationError("invalid_trace_id")
-        if not _SAFE_ID_RE.match(span_id):
+        if not _LABEL_RE.fullmatch(span_id):
             raise TelemetryValidationError("invalid_span_id")
         if method not in VALID_METHODS:
             raise TelemetryValidationError("invalid_method")
-        if not _SAFE_ROUTE_RE.match(route):
+        if not _SAFE_ROUTE_RE.fullmatch(route):
             raise TelemetryValidationError("invalid_route")
         if not isinstance(status, int) or not (100 <= status <= 599):
             raise TelemetryValidationError("invalid_status")
-        if not isinstance(latency_ms, (int, float)) or isinstance(latency_ms, bool) or latency_ms < 0:
+        if (
+            not isinstance(latency_ms, (int, float))
+            or isinstance(latency_ms, bool)
+            or not 0 <= latency_ms <= 86_400_000
+        ):
             raise TelemetryValidationError("invalid_latency_ms")
         return {
             "kind": "request",
@@ -81,7 +86,15 @@ def build_safe_event(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
             raise TelemetryValidationError(f"invalid_level:{level}")
         category = str(fields.get("category", ""))
         code = str(fields.get("code", ""))
-        if not _SAFE_CODE_RE.match(category) or not _SAFE_CODE_RE.match(code):
+        if category not in {
+            "timeout",
+            "database",
+            "access",
+            "availability",
+            "capacity",
+            "exception",
+            "connection",
+        } or not _SAFE_CODE_RE.fullmatch(code):
             raise TelemetryValidationError("invalid_category_or_code")
         ev: dict[str, Any] = {
             "kind": "log",
@@ -93,14 +106,18 @@ def build_safe_event(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
         }
         if "trace_id" in fields and fields["trace_id"] is not None:
             trace_id = str(fields["trace_id"])
-            if not _TRACE_RE.match(trace_id):
+            if not _TRACE_RE.fullmatch(trace_id):
                 raise TelemetryValidationError("invalid_trace_id")
             ev["trace_id"] = trace_id
         return ev
 
     if kind == "metric":
         value = fields.get("value")
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not -1e15 <= value <= 1e15
+        ):
             raise TelemetryValidationError("invalid_metric_value")
         return {
             "kind": "metric",
@@ -113,9 +130,15 @@ def build_safe_event(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
         event = str(fields.get("event", ""))
         actor = str(fields.get("actor", ""))
         zone = str(fields.get("zone", ""))
-        if not _SAFE_CODE_RE.match(event) or not _SAFE_CODE_RE.match(zone):
+        if event not in {
+            "auth_failure",
+            "auth_success",
+            "access_denied",
+            "privilege_change",
+            "policy_violation",
+        } or not _LABEL_RE.fullmatch(zone):
             raise TelemetryValidationError("invalid_security_field")
-        if not _SAFE_ID_RE.match(actor):
+        if not _LABEL_RE.fullmatch(actor):
             raise TelemetryValidationError("invalid_actor_alias")
         return {
             "kind": "security",
@@ -142,10 +165,21 @@ def encode_packet(events: list[dict[str, Any]]) -> bytes:
     return encoded
 
 
-def export_safe(service_name: str, kind: str, fields: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+def export_safe(
+    service_name: str, kind: str, fields: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
     """Validate a single event for safe telemetry export; isolate rejections."""
     if service_name not in SERVICE_KEY_FILES:
         return None, f"unknown_service:{service_name}"
+    expected = {
+        "api": "request",
+        "relay": "log",
+        "rules": "log",
+        "notifications": "log",
+        "access": "security",
+    }
+    if kind != expected.get(service_name, "metric"):
+        return None, "service_kind_mismatch"
     try:
         ev = build_safe_event(kind, fields)
         # Ensure single event fits packet contract

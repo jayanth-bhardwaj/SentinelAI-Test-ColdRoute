@@ -5,23 +5,21 @@ from __future__ import annotations
 import logging
 import signal
 import time
-import uuid
 
 import httpx
 from sqlalchemy import text
 
 from coldroute.config import Settings, get_settings
 from coldroute.logging_utils import configure_logging, log_safe
-from coldroute.storage.db import db_now, get_session_factory
-from coldroute.storage.models import TelemetryOutbox
-from coldroute.telemetry.allowlist import export_safe
+from coldroute.storage.db import get_session_factory
+from coldroute.telemetry.events import enqueue
 
 logger = logging.getLogger("coldroute.telemetry.sampler")
 
 
-def _fetch_ready_messages(settings: Settings) -> int:
+def _fetch_ready_messages(settings: Settings) -> int | None:
     if not settings.amqp_monitor_url:
-        return 0
+        return None
     url = f"{settings.amqp_monitor_url.rstrip('/')}/api/queues/%2F/rules.v1"
     try:
         resp = httpx.get(
@@ -30,27 +28,32 @@ def _fetch_ready_messages(settings: Settings) -> int:
             timeout=5.0,
         )
         if resp.status_code == 200:
-            return int(resp.json().get("messages_ready", 0))
-    except Exception:
+            value = resp.json().get("messages_ready")
+            if type(value) is int and value >= 0:
+                return value
+    except (httpx.HTTPError, ValueError, AttributeError):
         pass
-    return 0
+    logger.warning("broker_gauge_unavailable")
+    return None
 
 
 def sample_gauges_once(settings: Settings) -> int:
     if not settings.telemetry_enabled:
         return 0
+    ready_msgs = _fetch_ready_messages(settings)
     session = get_session_factory()()
     enqueued = 0
     try:
-        now = db_now(session)
-        ts = int(now.timestamp())
-        row = session.execute(
-            text(
-                "SELECT oldest_work_age_seconds, missing_contact_count, pending_export_count "
-                "FROM telemetry_gauges"
+        row = (
+            session.execute(
+                text(
+                    "SELECT oldest_work_age_seconds, missing_contact_count, pending_export_count "
+                    "FROM telemetry_gauges"
+                )
             )
-        ).mappings().first()
-        ready_msgs = _fetch_ready_messages(settings)
+            .mappings()
+            .first()
+        )
         samples = [
             ("ready_messages", ready_msgs),
             ("oldest_work", int(row["oldest_work_age_seconds"] or 0) if row else 0),
@@ -58,23 +61,7 @@ def sample_gauges_once(settings: Settings) -> int:
             ("pending_export", int(row["pending_export_count"] or 0) if row else 0),
         ]
         for svc, value in samples:
-            ev_id = f"{svc}-{uuid.uuid4().hex[:12]}"
-            clean, err = export_safe(
-                svc,
-                "metric",
-                {"event_id": ev_id, "timestamp": ts, "value": value},
-            )
-            if clean and not err:
-                session.add(
-                    TelemetryOutbox(
-                        service_name=svc,
-                        event_id=ev_id,
-                        payload=clean,
-                        status="pending",
-                        attempts=0,
-                        due_at=now,
-                    )
-                )
+            if value is not None and enqueue(session, svc, "metric", value=value):
                 enqueued += 1
         session.commit()
         return enqueued

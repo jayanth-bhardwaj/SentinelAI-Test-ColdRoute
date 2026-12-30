@@ -89,6 +89,8 @@ services:
       dockerfile: Dockerfile
     image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
     command: ["api"]
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
     env_file:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/api.env
@@ -142,6 +144,8 @@ services:
   relay:
     image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
     command: ["relay"]
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
     env_file:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/relay.env
@@ -168,6 +172,8 @@ services:
   rules:
     image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
     command: ["rules"]
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
     env_file:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/rules.env
@@ -218,6 +224,8 @@ services:
   notifier:
     image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
     command: ["notifier"]
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
     env_file:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/notifier.env
@@ -275,6 +283,12 @@ services:
       COLDROUTE_TELEMETRY_CA_FILE: "${COLDROUTE_TELEMETRY_CA_FILE:-/run/telemetry_ca/ca.crt}"
     volumes:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry_keys:/run/telemetry_keys:ro
+      - type: bind
+        source: ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry_ca
+        target: /run/telemetry_ca
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       db:
         condition: service_healthy
@@ -293,6 +307,8 @@ services:
   telemetry-sampler:
     image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
     command: ["telemetry-sampler"]
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
     env_file:
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
       - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry.env

@@ -111,9 +111,12 @@ export const api = {
   listVehicles: () => request<{ items: Vehicle[] }>("/v1/vehicles"),
   listTrips: (params: Record<string, string>) => {
     const qs = new URLSearchParams(params).toString();
-    return request<{ items: Trip[]; next_cursor: string | null; server_time: string }>(
-      `/v1/trips${qs ? `?${qs}` : ""}`,
-    );
+    return request<{
+      items: Trip[];
+      next_cursor: string | null;
+      total_count?: number;
+      server_time: string;
+    }>(`/v1/trips${qs ? `?${qs}` : ""}`);
   },
   getTrip: (id: string) => request<Trip>(`/v1/trips/${id}`),
   createTrip: (payload: {
@@ -143,13 +146,22 @@ export const api = {
       ifMatch: version,
       idempotencyKey: newIdemKey(),
     }),
-  getTripReadings: (id: string) =>
-    request<{
+  getTripReadings: (
+    id: string,
+    opts: { limit?: number; order?: "asc" | "desc"; cursor?: string } = {},
+  ) => {
+    const q = new URLSearchParams();
+    q.set("limit", String(opts.limit ?? 500));
+    q.set("order", opts.order ?? "desc");
+    if (opts.cursor) q.set("cursor", opts.cursor);
+    return request<{
       trip_id: string;
       items: ReadingPoint[];
       missing_ranges: { from_seq: number; to_seq: number }[];
       next_cursor: string | null;
-    }>(`/v1/trips/${id}/readings?limit=500`),
+      order?: string;
+    }>(`/v1/trips/${id}/readings?${q.toString()}`);
+  },
   listIncidents: (params: Record<string, string>) => {
     const qs = new URLSearchParams(params).toString();
     return request<{ items: Incident[] }>(`/v1/incidents${qs ? `?${qs}` : ""}`);

@@ -20,6 +20,7 @@ from coldroute.logging_utils import configure_logging, log_safe
 from coldroute.relay.broker import EXCHANGE_MAIN, open_blocking_connection
 from coldroute.storage.db import db_now, get_session_factory
 from coldroute.storage.models import WorkOutbox
+from coldroute.telemetry.events import enqueue
 
 logger = logging.getLogger("coldroute.relay")
 HEARTBEAT_FILE = Path("/tmp/heartbeat")
@@ -79,7 +80,7 @@ def mark_published(outbox_id: uuid.UUID, lease_id: uuid.UUID) -> bool:
     session = get_session_factory()()
     try:
         now = db_now(session)
-        res = session.execute(
+        trace = session.execute(
             update(WorkOutbox)
             .where(
                 WorkOutbox.id == outbox_id,
@@ -87,9 +88,20 @@ def mark_published(outbox_id: uuid.UUID, lease_id: uuid.UUID) -> bool:
                 WorkOutbox.published_at.is_(None),
             )
             .values(published_at=now, lease_id=None, lease_until=None, last_error=None)
-        )
+            .returning(WorkOutbox.trace_id)
+        ).scalar_one_or_none()
+        if trace:
+            enqueue(
+                session,
+                "relay",
+                "log",
+                trace_id=trace,
+                level="info",
+                category="connection",
+                code="relay_published",
+            )
         session.commit()
-        return int(getattr(res, "rowcount", 0) or 0) > 0
+        return trace is not None
     except Exception:
         session.rollback()
         raise
@@ -102,7 +114,7 @@ def mark_failed(outbox_id: uuid.UUID, lease_id: uuid.UUID, error_code: str, atte
     session = get_session_factory()()
     try:
         now = db_now(session)
-        session.execute(
+        trace = session.execute(
             update(WorkOutbox)
             .where(WorkOutbox.id == outbox_id, WorkOutbox.lease_id == lease_id)
             .values(
@@ -111,7 +123,18 @@ def mark_failed(outbox_id: uuid.UUID, lease_id: uuid.UUID, error_code: str, atte
                 due_at=now + dt.timedelta(seconds=delay_s),
                 last_error=error_code[:120],
             )
-        )
+            .returning(WorkOutbox.trace_id)
+        ).scalar_one_or_none()
+        if trace:
+            enqueue(
+                session,
+                "relay",
+                "log",
+                trace_id=trace,
+                level="warning",
+                category="connection",
+                code="publish_retry",
+            )
         session.commit()
     except Exception:
         session.rollback()

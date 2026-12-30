@@ -54,6 +54,7 @@ from coldroute.storage.services import (
     finish_trip,
     missing_ranges_for_trip,
     record_audit,
+    trip_effective_contact_time,
 )
 
 router = APIRouter(prefix="/v1", tags=["trips"])
@@ -64,7 +65,7 @@ def _contact_status(
 ) -> tuple[str, int | None, int | None]:
     if trip.state not in ("active", "finishing"):
         return "inactive", None, None
-    ref_time = (device.last_contact_at if device else None) or trip.started_at
+    ref_time = trip_effective_contact_time(trip, device)
     contact_age = (
         max(0, int((now - ref_time.astimezone(dt.UTC)).total_seconds())) if ref_time else None
     )
@@ -236,45 +237,91 @@ def list_trips(
         stmt = stmt.where(Trip.origin_depot_id == depot.id)
     if state:
         stmt = stmt.where(Trip.state == state)
-
-    trips = db.execute(stmt.order_by(Trip.created_at.desc(), Trip.id.asc())).scalars().all()
-    now = db_now(db)
-    depots = {d.id: d for d in db.execute(select(Depot)).scalars().all()}
-    vehicles = {v.id: v for v in db.execute(select(Vehicle)).scalars().all()}
-    devices = {d.id: d for d in db.execute(select(Device)).scalars().all()}
-
-    items = [
-        _serialize_trip(db, t, now, settings, depots=depots, vehicles=vehicles, devices=devices)
-        for t in trips
-    ]
     if has_incident is not None:
-        items = [i for i in items if (i["open_incident_count"] > 0) == has_incident]
+        # Issue 25: push open-incident filter into SQL BEFORE loading/serializing trips.
+        open_inc_exists = (
+            select(Incident.id)
+            .where(Incident.trip_id == Trip.id, Incident.closed_at.is_(None))
+            .exists()
+        )
+        stmt = stmt.where(open_inc_exists if has_incident else ~open_inc_exists)
+
+    now = db_now(db)
+    trips = list(db.execute(stmt.order_by(Trip.created_at.desc(), Trip.id.asc())).scalars().all())
     if contact:
-        items = [i for i in items if i["contact_status"] == contact]
+        # Pre-filter contact status using only device map when requested
+        dev_ids = {t.device_id for t in trips if t.device_id is not None}
+        devs_pre = (
+            {d.id: d for d in db.execute(select(Device).where(Device.id.in_(dev_ids))).scalars().all()}
+            if dev_ids
+            else {}
+        )
+        trips = [
+            t for t in trips
+            if _contact_status(t, devs_pre.get(t.device_id) if t.device_id else None, now, settings)[0] == contact
+        ]
 
-    # Sort oldest unanswered alarm first, then active trips, then planned/completed
-    def sort_key(item: dict[str, Any]) -> tuple[int, str, str]:
-        if item["open_incident_count"] > 0 and item["oldest_open_incident_at"]:
-            return (0, item["oldest_open_incident_at"], item["reference"])
-        if item["state"] in ("active", "finishing"):
-            return (1, item["started_at"] or "", item["reference"])
-        if item["state"] == "planned":
-            return (2, item["planned_departure_at"], item["reference"])
-        return (3, item["completed_at"] or "", item["reference"])
+    # Sort oldest unanswered alarm first, then active trips, then planned/completed (using SQL-loaded IDs)
+    open_inc_map: dict[uuid.UUID, dt.datetime] = {}
+    if trips:
+        tids = [t.id for t in trips]
+        for inc_tid, det_at in db.execute(
+            select(Incident.trip_id, Incident.detected_at)
+            .where(Incident.trip_id.in_(tids), Incident.closed_at.is_(None))
+            .order_by(Incident.detected_at.asc())
+        ).all():
+            open_inc_map.setdefault(inc_tid, det_at)
 
-    items.sort(key=sort_key)
+    def trip_sort_key(t: Trip) -> tuple[int, str, str]:
+        if t.id in open_inc_map:
+            return (0, normalize_utc_iso(open_inc_map[t.id]), t.reference)
+        if t.state in ("active", "finishing"):
+            return (1, normalize_utc_iso(t.started_at) if t.started_at else "", t.reference)
+        if t.state == "planned":
+            return (2, normalize_utc_iso(t.planned_departure_at), t.reference)
+        return (3, normalize_utc_iso(t.completed_at) if t.completed_at else "", t.reference)
+
+    trips.sort(key=trip_sort_key)
+    total_count = len(trips)
 
     offset = 0
     if cursor:
         try:
             offset = max(0, int(cursor))
         except ValueError:
-            offset = 0
-    page = items[offset : offset + limit]
-    next_cursor = str(offset + limit) if offset + limit < len(items) else None
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_cursor", "message": "Invalid cursor value"}
+            )
+    page_trips = trips[offset : offset + limit]
+    next_cursor = str(offset + limit) if offset + limit < total_count else None
+
+    # Serialize ONLY the requested page slice (Issue 25).
+    p_depots = {t.origin_depot_id for t in page_trips} | {t.destination_depot_id for t in page_trips}
+    p_vehicles = {t.vehicle_id for t in page_trips}
+    p_devices = {t.device_id for t in page_trips if t.device_id is not None}
+    depots = (
+        {d.id: d for d in db.execute(select(Depot).where(Depot.id.in_(p_depots))).scalars().all()}
+        if p_depots
+        else {}
+    )
+    vehicles = (
+        {v.id: v for v in db.execute(select(Vehicle).where(Vehicle.id.in_(p_vehicles))).scalars().all()}
+        if p_vehicles
+        else {}
+    )
+    devices = (
+        {d.id: d for d in db.execute(select(Device).where(Device.id.in_(p_devices))).scalars().all()}
+        if p_devices
+        else {}
+    )
+    page = [
+        _serialize_trip(db, t, now, settings, depots=depots, vehicles=vehicles, devices=devices)
+        for t in page_trips
+    ]
     return {
         "items": page,
         "next_cursor": next_cursor,
+        "total_count": total_count,
         "server_time": normalize_utc_iso(now),
     }
 
@@ -398,7 +445,7 @@ def get_trip(
         }
         for g in gaps
     ]
-    data["missing_ranges"] = missing_ranges_for_trip(db, trip.id)
+    data["missing_ranges"] = missing_ranges_for_trip(db, trip.id, final_seq=trip.final_seq)
     set_etag(response, trip.version)
     return data
 
@@ -522,6 +569,7 @@ def get_trip_readings(
     trip_id: uuid.UUID,
     limit: int = Query(default=200, ge=1, le=500),
     cursor: str | None = Query(default=None),
+    order: str = Query(default="asc", pattern="^(asc|desc)$"),
     auth: AuthContext = Depends(require_user),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -532,22 +580,34 @@ def get_trip_readings(
             obs_str, id_str = cursor.split("|", 1)
             obs_dt = dt.datetime.fromisoformat(obs_str.replace("Z", "+00:00"))
             last_id = uuid.UUID(id_str)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_cursor", "message": "Invalid readings cursor"}
+            ) from exc
+        if order == "desc":
+            stmt = stmt.where(
+                (Reading.observed_at < obs_dt)
+                | ((Reading.observed_at == obs_dt) & (Reading.id < last_id))
+            )
+        else:
             stmt = stmt.where(
                 (Reading.observed_at > obs_dt)
                 | ((Reading.observed_at == obs_dt) & (Reading.id > last_id))
             )
-        except Exception:
-            pass
-    rows = (
-        db.execute(stmt.order_by(Reading.observed_at.asc(), Reading.id.asc()).limit(limit + 1))
-        .scalars()
-        .all()
-    )
+    if order == "desc":
+        order_clauses = (Reading.observed_at.desc(), Reading.id.desc())
+    else:
+        order_clauses = (Reading.observed_at.asc(), Reading.id.asc())
+
+    rows = db.execute(stmt.order_by(*order_clauses).limit(limit + 1)).scalars().all()
     has_more = len(rows) > limit
     page = rows[:limit]
     next_cursor = (
         f"{normalize_utc_iso(page[-1].observed_at)}|{page[-1].id}" if has_more and page else None
     )
+    if order == "desc":
+        # Return chronologically ordered points for charting while cursor pages backwards to older rows.
+        page = list(reversed(page))
     items = []
     for r in page:
         delay_s = max(0, int((r.received_at - r.observed_at).total_seconds()))
@@ -568,8 +628,9 @@ def get_trip_readings(
     return {
         "trip_id": str(trip.id),
         "items": items,
-        "missing_ranges": missing_ranges_for_trip(db, trip.id),
+        "missing_ranges": missing_ranges_for_trip(db, trip.id, final_seq=trip.final_seq),
         "next_cursor": next_cursor,
+        "order": order,
     }
 
 
@@ -678,6 +739,30 @@ def export_trip_csv(
                 ),
             ]
         )
+    # Issue 05: also emit any missing ranges (including trailing ranges up to final_seq)
+    # not already covered by explicit gap review rows.
+    recorded_gap_bounds = {(int(g.from_seq), int(g.to_seq)) for g in gaps}
+    for mr in missing_ranges_for_trip(db, trip.id, final_seq=trip.final_seq):
+        bounds = (mr["from_seq"], mr["to_seq"])
+        if bounds not in recorded_gap_bounds:
+            writer.writerow(
+                [
+                    "missing_range",
+                    safe_csv_cell(trip.reference),
+                    safe_csv_cell(trip.state),
+                    str(trip.incomplete).lower(),
+                    safe_csv_cell(trip.final_seq),
+                    through_seq,
+                    mr["from_seq"],
+                    mr["to_seq"],
+                    "",
+                    "",
+                    "",
+                    "",
+                    "missing",
+                    "not_received",
+                ]
+            )
     for inc in incidents:
         writer.writerow(
             [

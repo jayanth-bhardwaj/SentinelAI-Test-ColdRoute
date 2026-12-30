@@ -18,6 +18,7 @@ from coldroute.config import Settings, get_settings
 from coldroute.logging_utils import configure_logging, log_safe
 from coldroute.storage.db import db_now, get_session_factory
 from coldroute.storage.models import Incident, NotificationJob, Trip
+from coldroute.telemetry.events import enqueue
 
 logger = logging.getLogger("coldroute.notifier")
 RETRY_DELAYS_SECONDS = [10, 30, 90, 270]
@@ -143,11 +144,22 @@ def _finalize_job(
             values["last_error_code"] = error_code[:64]
         if next_due_delay is not None:
             values["next_due_at"] = now + dt.timedelta(seconds=next_due_delay)
-        session.execute(
+        trace = session.execute(
             update(NotificationJob)
             .where(NotificationJob.id == job_id, NotificationJob.lease_id == lease_id)
             .values(**values)
-        )
+            .returning(NotificationJob.trace_id)
+        ).scalar_one_or_none()
+        if trace is not None:
+            enqueue(
+                session,
+                "notifications",
+                "log",
+                trace_id=trace or None,
+                level="info" if status == "sent" else "warning" if status == "pending" else "error",
+                category="connection",
+                code=f"notification_{status}",
+            )
         session.commit()
     except Exception:
         session.rollback()
@@ -156,10 +168,72 @@ def _finalize_job(
         session.close()
 
 
-def deliver_due_once(settings: Settings) -> dict[str, int]:
-    claimed = claim_due_jobs(batch_size=10, lease_seconds=settings.lease_seconds)
-    stats = {"sent": 0, "retried": 0, "failed": 0, "uncertain": 0}
-    for job in claimed:
+def _recheck_and_renew_job(
+    job_id: uuid.UUID,
+    lease_id: uuid.UUID,
+    action: str,
+    incident_id: str,
+    lease_seconds: int,
+) -> tuple[bool, str]:
+    """Issue 28: recheck lease ownership and cancellation right before SMTP send."""
+    session = get_session_factory()()
+    try:
+        now = db_now(session)
+        job = session.execute(
+            select(NotificationJob)
+            .where(NotificationJob.id == job_id, NotificationJob.lease_id == lease_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if job is None:
+            return False, "lease_lost"
+        if action == "escalation":
+            inc = session.get(Incident, uuid.UUID(incident_id))
+            if inc is not None:
+                cancel_reason = (
+                    "incident_closed"
+                    if inc.closed_at is not None
+                    else "already_acknowledged"
+                    if inc.acknowledged_at is not None
+                    else "already_recovered"
+                    if inc.recovered_at is not None
+                    else None
+                )
+                if cancel_reason is not None:
+                    job.status = "cancelled"
+                    job.cancel_reason = cancel_reason
+                    job.lease_id = None
+                    job.lease_until = None
+                    session.commit()
+                    return False, cancel_reason
+        job.lease_until = now + dt.timedelta(seconds=lease_seconds)
+        session.commit()
+        return True, "ok"
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def deliver_due_once(settings: Settings, max_jobs: int = 10) -> dict[str, int]:
+    """Claim one job at a time close to dispatch and recheck cancellation before SMTP send."""
+    stats = {"sent": 0, "retried": 0, "failed": 0, "uncertain": 0, "cancelled": 0}
+    for _ in range(max_jobs):
+        claimed = claim_due_jobs(batch_size=1, lease_seconds=settings.lease_seconds)
+        if not claimed:
+            break
+        job = claimed[0]
+        ok, reason = _recheck_and_renew_job(
+            job["id"],
+            job["lease_id"],
+            job["action"],
+            job["incident_id"],
+            settings.lease_seconds,
+        )
+        if not ok:
+            if reason != "lease_lost":
+                stats["cancelled"] += 1
+            continue
         msg = _build_email(job, settings)
         body_sent_phase = False
         try:

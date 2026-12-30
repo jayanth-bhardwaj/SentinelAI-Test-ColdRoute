@@ -70,6 +70,8 @@ export default function App() {
 
   // Fleet board state
   const [trips, setTrips] = useState<Trip[]>([]);
+  const [tripsNextCursor, setTripsNextCursor] = useState<string | null>(null);
+  const [tripsTotalCount, setTripsTotalCount] = useState<number | null>(null);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -85,11 +87,13 @@ export default function App() {
   // Detail state
   const [selectedTrip, setSelectedTrip] = useState<Trip | null>(null);
   const [readings, setReadings] = useState<ReadingPoint[]>([]);
+  const [readingsNextCursor, setReadingsNextCursor] = useState<string | null>(null);
   const [missingRanges, setMissingRanges] = useState<{ from_seq: number; to_seq: number }[]>([]);
   const [showTable, setShowTable] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailMsg, setDetailMsg] = useState<string | null>(null);
   const [finishSeqInput, setFinishSeqInput] = useState("");
+  const [finishSeqTripId, setFinishSeqTripId] = useState<string | null>(null);
   const [completeReason, setCompleteReason] = useState("");
   const [skipReasonByGap, setSkipReasonByGap] = useState<Record<string, string>>({});
 
@@ -166,7 +170,7 @@ export default function App() {
       .finally(() => setAuthLoading(false));
   }, []);
 
-  const loadBoard = useCallback(async () => {
+  const loadBoard = useCallback(async (cursor?: string) => {
     if (!me || !hasOpsRole) return;
     setBoardLoading(true);
     try {
@@ -175,12 +179,22 @@ export default function App() {
       if (contactFilter) params.contact = contactFilter;
       if (incidentFilter === "open") params.has_incident = "true";
       if (incidentFilter === "none") params.has_incident = "false";
+      if (cursor) params.cursor = cursor;
       const [tripsRes, vehRes, notifRes] = await Promise.all([
         api.listTrips(params),
         api.listVehicles(),
         api.opsNotifications(),
       ]);
-      setTrips(tripsRes.items);
+      if (cursor) {
+        setTrips((prev) => {
+          const seen = new Set(prev.map((t) => t.id));
+          return [...prev, ...tripsRes.items.filter((t) => !seen.has(t.id))];
+        });
+      } else {
+        setTrips(tripsRes.items);
+      }
+      setTripsNextCursor(tripsRes.next_cursor);
+      setTripsTotalCount(tripsRes.total_count ?? null);
       setVehicles(vehRes.items);
       setNotifSummary(notifRes);
       setLastUpdated(tripsRes.server_time);
@@ -193,14 +207,38 @@ export default function App() {
     }
   }, [me, hasOpsRole, originFilter, contactFilter, incidentFilter]);
 
-  const loadTripDetail = useCallback(async (id: string) => {
+  const loadTripDetail = useCallback(async (id: string, olderCursor?: string) => {
     setDetailError(null);
     try {
-      const [t, r] = await Promise.all([api.getTrip(id), api.getTripReadings(id)]);
+      const [t, r] = await Promise.all([
+        api.getTrip(id),
+        api.getTripReadings(id, { limit: 500, order: "desc", cursor: olderCursor }),
+      ]);
       setSelectedTrip(t);
-      setReadings(r.items);
+      if (olderCursor) {
+        setReadings((prev) => {
+          const byId = new Map<string, ReadingPoint>();
+          for (const item of [...r.items, ...prev]) byId.set(item.id, item);
+          return Array.from(byId.values()).sort((a, b) =>
+            a.observed_at === b.observed_at
+              ? a.id.localeCompare(b.id)
+              : a.observed_at.localeCompare(b.observed_at),
+          );
+        });
+      } else {
+        setReadings(r.items);
+      }
+      setReadingsNextCursor(r.next_cursor);
       setMissingRanges(r.missing_ranges);
-      if (t.final_seq !== null) setFinishSeqInput(String(t.final_seq));
+      // Issue 06: reset finishSeqInput on trip change; preserve edits only for the same trip.
+      setFinishSeqTripId((prevId) => {
+        if (prevId !== t.id) {
+          setFinishSeqInput(t.final_seq !== null ? String(t.final_seq) : "");
+        } else if (t.final_seq !== null) {
+          setFinishSeqInput(String(t.final_seq));
+        }
+        return t.id;
+      });
     } catch (err) {
       setDetailError(err instanceof Error ? err.message : "Failed to load trip");
     }
@@ -647,6 +685,24 @@ export default function App() {
                       </article>
                     ))}
                   </div>
+                  {(tripsNextCursor || tripsTotalCount !== null) && (
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "0.75rem", gap: "0.5rem" }}>
+                      <span style={{ fontSize: "0.85rem", color: "var(--muted)" }}>
+                        Showing {trips.length}
+                        {tripsTotalCount !== null ? ` of ${tripsTotalCount}` : ""} trips
+                      </span>
+                      {tripsNextCursor && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={boardLoading}
+                          onClick={() => void loadBoard(tripsNextCursor)}
+                        >
+                          Load more trips
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -843,21 +899,32 @@ export default function App() {
                       {selectedTrip.state === "active" && (
                         <>
                           <label className="field">
-                            Final seq
+                            Recorder sealed final seq
                             <input
                               type="number"
                               min={0}
-                              value={finishSeqInput}
-                              onChange={(e) => setFinishSeqInput(e.target.value)}
-                              style={{ width: 110 }}
+                              step={1}
+                              value={finishSeqTripId === selectedTrip.id ? finishSeqInput : ""}
+                              onChange={(e) => {
+                                setFinishSeqTripId(selectedTrip.id);
+                                setFinishSeqInput(e.target.value);
+                              }}
+                              placeholder="Enter sealed seq"
+                              style={{ width: 140 }}
                             />
                           </label>
                           <button
                             type="button"
                             className="btn"
+                            disabled={
+                              finishSeqTripId !== selectedTrip.id ||
+                              finishSeqInput.trim() === "" ||
+                              Number.isNaN(Number(finishSeqInput)) ||
+                              Number(finishSeqInput) < 0
+                            }
                             onClick={() =>
                               void runTripAction("finish", {
-                                final_seq: parseInt(finishSeqInput || String(selectedTrip.last_sample_seq ?? 0), 10),
+                                final_seq: parseInt(finishSeqInput, 10),
                               })
                             }
                           >
@@ -905,15 +972,28 @@ export default function App() {
                 </div>
 
                 <div className="card">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-                    <h2 style={{ margin: 0, fontSize: "1.1rem" }}>Temperature History</h2>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => setShowTable((s) => !s)}
-                    >
-                      {showTable ? "Show chart" : "Show table alternative"}
-                    </button>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem", flexWrap: "wrap", gap: "0.5rem" }}>
+                    <h2 style={{ margin: 0, fontSize: "1.1rem" }}>
+                      Temperature History ({readings.length} loaded)
+                    </h2>
+                    <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                      {readingsNextCursor && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          onClick={() => void loadTripDetail(selectedTrip.id, readingsNextCursor)}
+                        >
+                          Load older readings
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setShowTable((s) => !s)}
+                      >
+                        {showTable ? "Show chart" : "Show table alternative"}
+                      </button>
+                    </div>
                   </div>
                   {showTable ? (
                     <table>

@@ -62,6 +62,24 @@ def _utc_now() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _sqlite_pending(db_path: Path, trip_id: str) -> int:
+    import sqlite3
+
+    if not db_path.exists():
+        return 0
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM samples WHERE trip_id=? AND status='pending'",
+            (trip_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
 def _wait_for(predicate, timeout_s: float = 45.0, interval_s: float = 1.0, desc: str = "condition") -> Any:
     deadline = time.monotonic() + timeout_s
     last = None
@@ -593,17 +611,17 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
 
         _run_case(results, "A10", case_a10)
 
-        # F01: Edge offline SQLite persistence + restart halfway + contact loss + drain
+        # F01 (Issue 21): Run real edge recorder subprocess, pause uploads, restart halfway, reconnect & drain
         def case_f01():
-            from edge.recorder import upload_one_sample
+            import os
+
             from edge.store import EdgeStore
 
             t = _create_trip(n1, ref=f"F01-{uuid.uuid4().hex[:4]}", origin_code="NORTH", dest_code="RIVER", vehicle_tag="V01")
             t = _dispatch_trip(n1, t).json()
-            base = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=130)
-            _psql(project, f"UPDATE trips SET started_at='{(base - dt.timedelta(seconds=10)).isoformat()}' WHERE id='{t['id']}'")
-            _psql(project, f"UPDATE devices SET last_contact_at='{(base - dt.timedelta(seconds=10)).isoformat()}' WHERE id='{t['device_id']}'")
-            # Force contact age >= 60s so scheduler flags contact loss
+            base = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=70)
+            _psql(project, f"UPDATE trips SET started_at='{base.isoformat()}' WHERE id='{t['id']}'")
+            _psql(project, f"UPDATE devices SET last_contact_at='{base.isoformat()}' WHERE id='{t['device_id']}'")
             _wait_for(
                 lambda: int(_psql(project, f"SELECT COUNT(*) FROM incidents WHERE trip_id='{t['id']}' AND kind='contact'")) == 1,
                 timeout_s=20,
@@ -611,30 +629,102 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
             )
             with tempfile.TemporaryDirectory() as td:
                 db_path = Path(td) / "f01.sqlite3"
-                s = EdgeStore(db_path)
-                for i in range(6):
-                    s.record_sample(trip_id=t["id"], device_ref="DEV-01", observed_at=base + dt.timedelta(seconds=i * 10), temp_mc=5000 + i * 50)
-                s.close()
-                # Restart recorder halfway
-                s = EdgeStore(db_path)
-                for i in range(6, 12):
-                    s.record_sample(trip_id=t["id"], device_ref="DEV-01", observed_at=base + dt.timedelta(seconds=i * 10), temp_mc=5000 + i * 50)
-                assert s.pending_count(t["id"]) == 12
-                while True:
-                    p = s.oldest_pending(t["id"])
-                    if p is None:
-                        break
-                    out = upload_one_sample(client=dev_client, store=s, sample=p, api_url=base_url, device_token=dev_secrets["DEV-01"])
-                    assert out in ("accepted", "duplicate"), f"unexpected {out}"
-                assert s.pending_count(t["id"]) == 0
-                s.close()
-            _wait_for(
-                lambda: int(_psql(project, f"SELECT through_seq FROM rule_cursor WHERE trip_id='{t['id']}'")) == 12,
-                desc="F01 cursor drained 12",
-            )
+                # Seed last confirmed active assignment (as if confirmed before link dropped)
+                seed_store = EdgeStore(db_path)
+                seed_store.save_active_assignment(
+                    trip_id=t["id"], state="active", interval_seconds=1, final_seq=None
+                )
+                seed_store.close()
+
+                env_paused = {
+                    **os.environ,
+                    "COLDROUTE_EDGE_API_URL": base_url,
+                    "COLDROUTE_EDGE_CA_FILE": ca_file,
+                    "COLDROUTE_EDGE_DEVICE_REF": "DEV-01",
+                    "COLDROUTE_EDGE_DEVICE_TOKEN": dev_secrets["DEV-01"],
+                    "COLDROUTE_EDGE_DB_PATH": str(db_path),
+                    "COLDROUTE_EDGE_INTERVAL_SECONDS": "1",
+                    "COLDROUTE_EDGE_UPLOAD_PAUSED": "true",
+                    "COLDROUTE_EDGE_POLL_SECONDS": "1.0",
+                }
+                proc1 = subprocess.Popen([sys.executable, "-m", "coldroute.cli", "edge"], env=env_paused)
+                try:
+                    _wait_for(
+                        lambda: _sqlite_pending(db_path, t["id"]) >= 6,
+                        timeout_s=20,
+                        interval_s=0.5,
+                        desc="F01 proc1 recorded 6 offline samples",
+                    )
+                finally:
+                    proc1.terminate()
+                    proc1.wait(timeout=10)
+
+                # Restart recorder halfway while still disconnected
+                proc2 = subprocess.Popen([sys.executable, "-m", "coldroute.cli", "edge"], env=env_paused)
+                try:
+                    _wait_for(
+                        lambda: _sqlite_pending(db_path, t["id"]) >= 12,
+                        timeout_s=20,
+                        interval_s=0.5,
+                        desc="F01 proc2 recorded >=12 offline samples",
+                    )
+                finally:
+                    proc2.terminate()
+                    proc2.wait(timeout=10)
+
+                # Capture expected recorded sample count and timestamps before reconnect
+                snap_store = EdgeStore(db_path)
+                expected_count = snap_store.seal_final_seq(t["id"])
+                snap_store.save_active_assignment(
+                    trip_id=t["id"], state="finishing", interval_seconds=1, final_seq=expected_count
+                )
+                expected_rows = snap_store.conn.execute(
+                    "SELECT seq, observed_at FROM samples WHERE trip_id=? ORDER BY seq",
+                    (t["id"],),
+                ).fetchall()
+                snap_store.close()
+                assert expected_count >= 12
+
+                # Mark server trip finishing with exact sealed seq so live recorder finishes cleanly
+                cur_t = n1.client.get(f"{base_url}/v1/trips/{t['id']}").json()
+                rf = n1.client.post(
+                    f"{base_url}/v1/trips/{t['id']}/finish",
+                    json={"final_seq": expected_count},
+                    headers=n1.headers(if_match=cur_t["version"], idem=f"f01-fin-{uuid.uuid4().hex[:6]}"),
+                )
+                assert rf.status_code == 200
+
+                # Restart recorder with uploads enabled — must drain ALL pending through seal!
+                env_online = {**env_paused, "COLDROUTE_EDGE_UPLOAD_PAUSED": "false"}
+                proc3 = subprocess.Popen([sys.executable, "-m", "coldroute.cli", "edge"], env=env_online)
+                try:
+                    _wait_for(
+                        lambda: _sqlite_pending(db_path, t["id"]) == 0,
+                        timeout_s=45,
+                        interval_s=0.5,
+                        desc="F01 proc3 drained all offline samples",
+                    )
+                finally:
+                    proc3.terminate()
+                    proc3.wait(timeout=10)
+
+                _wait_for(
+                    lambda: int(_psql(project, f"SELECT through_seq FROM rule_cursor WHERE trip_id='{t['id']}'")) == expected_count,
+                    timeout_s=30,
+                    desc="F01 server cursor reached sealed final_seq",
+                )
+                # Confirm original sample timestamps survived intact
+                srv_times = _psql(
+                    project,
+                    f"SELECT seq::text || '|' || to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM readings WHERE trip_id='{t['id']}' ORDER BY seq",
+                ).splitlines()
+                exp_times = [f"{int(r['seq'])}|{r['observed_at']}" for r in expected_rows]
+                assert srv_times == exp_times, f"timestamp mismatch srv={srv_times[:3]} exp={exp_times[:3]}"
             rec = _psql(project, f"SELECT recovered_at IS NOT NULL FROM incidents WHERE trip_id='{t['id']}' AND kind='contact'")
             assert rec == "t"
-            return "12 persisted across restart; contact loss opened & recovered; missing=[]", f"trip={t['reference']}"
+            missing = n1.client.get(f"{base_url}/v1/trips/{t['id']}").json()["missing_ranges"]
+            assert missing == [], f"expected empty missing_ranges, got {missing}"
+            return f"real edge subprocess recorded {expected_count} across restart; all timestamps & receipts matched; missing=[]", f"trip={t['reference']}"
 
         _run_case(results, "F01. Edge offline", case_f01)
 
@@ -671,31 +761,39 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
 
             # F06: Mailpit outage -> failed attempt -> restore -> sent with matching Message-ID
             def case_f06():
-                _run(["docker", "compose", "-p", project, "stop", "mailpit"])
-                # Create a fresh temperature incident via V01 (already active from F01)
-                t = _psql(project, "SELECT id FROM trips WHERE reference LIKE 'F01-%' ORDER BY created_at DESC LIMIT 1")
+                t = a01_trip_holder["trip"]["id"]
                 cur = int(_psql(project, f"SELECT through_seq FROM rule_cursor WHERE trip_id='{t}'"))
                 base = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=40)
-                for i in range(1, 4):
-                    r = _send_reading(dev_client, base_url, dev_secrets["DEV-01"], t, cur + i, (base + dt.timedelta(seconds=i * 10)).strftime("%Y-%m-%dT%H:%M:%SZ"), 9500)
-                    assert r.status_code == 201
-                inc_id = _wait_for(
-                    lambda: _psql(project, f"SELECT id FROM incidents WHERE trip_id='{t}' AND kind='temperature' AND closed_at IS NULL LIMIT 1") or None,
-                    timeout_s=30,
-                    desc="F06 incident opened",
-                )
-                _wait_for(
-                    lambda: int(_psql(project, f"SELECT COALESCE(MAX(attempts), 0) FROM notification_jobs WHERE incident_id='{inc_id}' AND status='pending'")) >= 1,
-                    timeout_s=25,
-                    desc="F06 failed attempt while mailpit down",
-                )
-                _run(["docker", "compose", "-p", project, "start", "mailpit"])
-                _wait_for(
-                    lambda: httpx.get(f"{mailpit_url}/api/v1/info", timeout=3.0).status_code == 200,
-                    timeout_s=30,
-                    desc="Mailpit restarted",
-                )
-                # Pull retry due time forward slightly so we don't wait 10s needlessly? No, 10s retry is fast!
+                _run(["docker", "compose", "-p", project, "stop", "mailpit"])
+                try:
+                    for i in range(1, 4):
+                        r = _send_reading(
+                            dev_client,
+                            base_url,
+                            dev_secrets["DEV-07"],
+                            t,
+                            cur + i,
+                            (base + dt.timedelta(seconds=i * 10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            9500,
+                        )
+                        assert r.status_code == 201, f"F06 reading failed: {r.status_code} {r.text}"
+                    inc_id = _wait_for(
+                        lambda: _psql(project, f"SELECT id FROM incidents WHERE trip_id='{t}' AND kind='temperature' AND closed_at IS NULL LIMIT 1") or None,
+                        timeout_s=30,
+                        desc="F06 incident opened",
+                    )
+                    _wait_for(
+                        lambda: int(_psql(project, f"SELECT COALESCE(MAX(attempts), 0) FROM notification_jobs WHERE incident_id='{inc_id}' AND status='pending'")) >= 1,
+                        timeout_s=25,
+                        desc="F06 failed attempt while mailpit down",
+                    )
+                finally:
+                    _run(["docker", "compose", "-p", project, "start", "mailpit"])
+                    _wait_for(
+                        lambda: httpx.get(f"{mailpit_url}/api/v1/info", timeout=3.0).status_code == 200,
+                        timeout_s=30,
+                        desc="Mailpit restarted",
+                    )
                 _wait_for(
                     lambda: int(_psql(project, f"SELECT COUNT(*) FROM notification_jobs WHERE incident_id='{inc_id}' AND status='sent'")) >= 1,
                     timeout_s=35,
@@ -767,58 +865,157 @@ def run_all(project: str, gateway_port: int, mailpit_port: int, include_drills: 
 
             _run_case(results, "F08. Invalid message", case_f08)
 
-            # F05: Database unavailable -> /ready returns 503 -> restore -> flushes
+            # F05 (Issue 22): DB unavailable -> always restore in finally -> retain 6 ticks -> replay in order
             def case_f05():
-                _run(["docker", "compose", "-p", project, "stop", "db"])
-                try:
-                    r_ready = dev_client.get(f"{base_url}/ready", timeout=5.0)
-                    ready_code = r_ready.status_code
-                except httpx.HTTPError:
-                    ready_code = 503
-                assert ready_code >= 500, f"expected 5xx while DB down, got {ready_code}"
-                _run(["docker", "compose", "-p", project, "start", "db"])
+                from edge.recorder import upload_one_sample
+                from edge.store import EdgeStore
+
+                t = a01_trip_holder["trip"]
+                start_seq = int(_psql(project, f"SELECT COALESCE(MAX(seq), 0) FROM readings WHERE trip_id='{t['id']}'")) + 1
+                _psql(project, f"UPDATE rule_cursor SET through_seq={start_seq - 1} WHERE trip_id='{t['id']}'")
+                base = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=70)
+                with tempfile.TemporaryDirectory() as td:
+                    edge_db = EdgeStore(Path(td) / "f05.sqlite3")
+                    edge_db.conn.execute(
+                        "INSERT OR REPLACE INTO trip_state (trip_id, next_seq) VALUES (?, ?)",
+                        (t["id"], start_seq),
+                    )
+                    _run(["docker", "compose", "-p", project, "stop", "db"])
+                    try:
+                        try:
+                            r_ready = dev_client.get(f"{base_url}/ready", timeout=5.0)
+                            ready_code = r_ready.status_code
+                        except httpx.HTTPError:
+                            ready_code = 503
+                        assert ready_code >= 500, f"expected 5xx while DB down, got {ready_code}"
+                        # Attempt 6 ticks while DB is down; intake fails, EdgeStore keeps all 6 pending
+                        for i in range(6):
+                            seq, _ = edge_db.record_sample(
+                                trip_id=t["id"],
+                                device_ref="DEV-07",
+                                observed_at=base + dt.timedelta(seconds=i * 10),
+                                temp_mc=5000 + i * 25,
+                            )
+                            assert seq == start_seq + i
+                        p = edge_db.oldest_pending(t["id"])
+                        assert p is not None
+                        out_down = upload_one_sample(
+                            client=dev_client,
+                            store=edge_db,
+                            sample=p,
+                            api_url=base_url,
+                            device_token=dev_secrets["DEV-07"],
+                        )
+                        assert out_down in ("retry_network", "retry_backoff")
+                        assert edge_db.pending_count(t["id"]) == 6
+                    finally:
+                        _run(["docker", "compose", "-p", project, "start", "db"])
+                        _wait_for(
+                            lambda: dev_client.get(f"{base_url}/ready", timeout=5.0).status_code == 200,
+                            timeout_s=45,
+                            desc="API /ready restored after DB restart",
+                        )
+                    # Clear retry_at so replay flushes immediately after restoration
+                    edge_db.conn.execute("UPDATE samples SET next_retry_at=NULL WHERE trip_id=?", (t["id"],))
+                    replayed = []
+                    while True:
+                        p = edge_db.oldest_pending(t["id"])
+                        if p is None:
+                            break
+                        out = upload_one_sample(
+                            client=dev_client,
+                            store=edge_db,
+                            sample=p,
+                            api_url=base_url,
+                            device_token=dev_secrets["DEV-07"],
+                        )
+                        assert out in ("accepted", "duplicate"), f"unexpected {out}"
+                        replayed.append(p.seq)
+                    edge_db.close()
+                assert replayed == [start_seq + i for i in range(6)]
                 _wait_for(
-                    lambda: dev_client.get(f"{base_url}/ready", timeout=5.0).status_code == 200,
-                    timeout_s=45,
-                    desc="API /ready restored after DB restart",
+                    lambda: int(_psql(project, f"SELECT through_seq FROM rule_cursor WHERE trip_id='{t['id']}'")) >= start_seq + 5,
+                    timeout_s=30,
+                    desc="F05 cursor drained 6 replayed ticks",
                 )
-                return f"/ready returned {ready_code} during DB stop; restored to 200", "Same DB volume preserved"
+                return f"/ready={ready_code} during DB stop; 6 ticks retained & replayed in order {replayed[0]}..{replayed[-1]}", "Same DB volume preserved"
 
             _run_case(results, "F05. Database unavailable", case_f05)
 
-            # F09: Backup and restore counts reconciliation
+            # F09 (Issue 23): Backup and restore full integrity reconciliation (counts + cursors + receipts + unresolved mail)
             def case_f09():
-                from ops.backup_restore import backup, restore, snapshot_counts
+                from ops.backup_restore import backup, restore, snapshot_integrity
 
-                before = snapshot_counts(project)
+                before = snapshot_integrity(project)
                 with tempfile.TemporaryDirectory() as td:
                     dump_path = str(Path(td) / "coldroute.sql")
                     backup(project, dump_path)
-                    # Restore into a fresh database coldroute_restore_check inside the same isolated db container
                     _psql(project, "DROP DATABASE IF EXISTS coldroute_restore_check;", db_name="postgres")
                     _psql(project, "CREATE DATABASE coldroute_restore_check;", db_name="postgres")
-                    restore(project, dump_path, db_name="coldroute_restore_check")
-                    after = snapshot_counts(project, db_name="coldroute_restore_check")
-                    _psql(project, "DROP DATABASE coldroute_restore_check;", db_name="postgres")
-                assert before == after, f"mismatch before={before} after={after}"
-                return f"All {len(before)} table counts matched identically", json.dumps(after)
+                    try:
+                        restore(project, dump_path, db_name="coldroute_restore_check")
+                        after = snapshot_integrity(project, db_name="coldroute_restore_check")
+                    finally:
+                        _psql(project, "DROP DATABASE IF EXISTS coldroute_restore_check;", db_name="postgres")
+                assert before == after, "integrity mismatch after restore"
+                return (
+                    f"{len(before['counts'])} tables, {len(before['cursors'])} cursors, "
+                    f"{len(before['receipts'])} receipts, {len(before['unresolved_mail'])} unresolved mail matched",
+                    json.dumps(after["counts"]),
+                )
 
             _run_case(results, "F09. Restore", case_f09)
 
-        # Short smoke with forced session expiry (section 26)
+        # Short smoke with scoped session expiry and 4-device windows (Issue 23)
         def case_smoke():
+            smoke_vehicles = [("V05", "DEV-05", "RIVER", r1), ("V06", "DEV-06", "RIVER", r1), ("V04", "DEV-04", "RIVER", r1), ("V02", "DEV-02", "NORTH", n1)]
+            # Pick 4 currently idle trips/vehicles dynamically (use V04/V05/V06 + newly enrolled temp or existing active)
+            # Reuse fresh trips on V04, V05, V06 (RIVER) plus an active trip check using API session
+            created = []
+            for vtag, dref, origin, sess in smoke_vehicles[:3]:
+                tr = _create_trip(sess, ref=f"SMK-{vtag}-{uuid.uuid4().hex[:4]}", origin_code=origin, dest_code="HILL", vehicle_tag=vtag)
+                dr = _dispatch_trip(sess, tr)
+                assert dr.status_code == 200
+                created.append((dr.json()["id"], dref))
+            # 4th device: reuse V07's active trip from A01 if active
+            t4_id = a01_trip_holder["trip"]["id"]
+            t4_start_seq = int(_psql(project, f"SELECT COALESCE(MAX(seq), 0) FROM readings WHERE trip_id='{t4_id}'"))
+            created.append((t4_id, "DEV-07"))
+
             s_tmp = ApiSession(base_url, ca_file)
             s_tmp.login("n1", user_pwds["n1"])
             assert s_tmp.client.get(f"{base_url}/v1/me").status_code == 200
-            # Force session expiry in DB
-            _psql(project, "UPDATE sessions SET last_seen_at = now() - interval '31 minutes' WHERE revoked_at IS NULL")
+            raw_cookie = s_tmp.client.cookies.get("coldroute_session", "")
+            assert raw_cookie
+            from coldroute.security import hash_opaque_token
+
+            tok_hash = hash_opaque_token(raw_cookie)
+            # Window 1: send 1 reading per device (4 total)
+            for idx, (tid, dref) in enumerate(created):
+                seq = (t4_start_seq + 1) if idx == 3 else 1
+                assert _send_reading(dev_client, base_url, dev_secrets[dref], tid, seq, _utc_now(), 5100).status_code == 201
+
+            # Force idle expiry ONLY on this specific test session (never global UPDATE!)
+            _psql(project, f"UPDATE sessions SET last_seen_at = now() - interval '31 minutes' WHERE token_hash = '{tok_hash}'")
             expired_code = s_tmp.client.get(f"{base_url}/v1/me").status_code
             assert expired_code == 401
-            # Re-authenticate in window 2
+
+            # Window 2: re-authenticate and send 1 more reading per device (4 total = 8 total)
             s_tmp.login("n1", user_pwds["n1"])
             assert s_tmp.client.get(f"{base_url}/v1/me").status_code == 200
+            for idx, (tid, dref) in enumerate(created):
+                seq = (t4_start_seq + 2) if idx == 3 else 2
+                assert _send_reading(dev_client, base_url, dev_secrets[dref], tid, seq, _utc_now(), 5200).status_code == 201
+            # Reconcile all 8 readings processed
+            for idx, (tid, _dref) in enumerate(created):
+                expected_seq = (t4_start_seq + 2) if idx == 3 else 2
+                _wait_for(
+                    lambda tid=tid, exp=expected_seq: int(_psql(project, f"SELECT through_seq FROM rule_cursor WHERE trip_id='{tid}'")) >= exp,
+                    timeout_s=30,
+                    desc=f"SMOKE cursor {tid[:8]}",
+                )
             s_tmp.close()
-            return f"Window 1 OK -> forced idle expiry ({expired_code}) -> Window 2 re-auth OK", "Smoke passed"
+            return f"4 devices x 2 windows (8 readings) reconciled; scoped session expiry ({expired_code}) -> re-auth OK", "Smoke passed"
 
         _run_case(results, "SMOKE", case_smoke)
 

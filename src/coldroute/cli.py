@@ -44,6 +44,25 @@ def _cmd_api() -> int:
     return 0
 
 
+def _cmd_cleanup() -> int:
+    from coldroute.storage.cleanup import purge_expired_api_receipts, purge_sent_telemetry
+    from coldroute.storage.db import session_scope
+
+    with session_scope() as session:
+        receipts_removed = purge_expired_api_receipts(session)
+        telemetry_removed = purge_sent_telemetry(session)
+    print(
+        json.dumps(
+            {
+                "status": "cleaned",
+                "expired_api_receipts_removed": receipts_removed,
+                "sent_telemetry_removed": telemetry_removed,
+            }
+        )
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="coldroute", description="ColdRoute process launcher")
     parser.add_argument(
@@ -51,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=[
             "migrate",
             "seed",
+            "cleanup",
             "api",
             "relay",
             "rules",
@@ -67,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_migrate()
     if args.command == "seed":
         return _cmd_seed()
+    if args.command == "cleanup":
+        return _cmd_cleanup()
     if args.command == "api":
         return _cmd_api()
     if args.command == "relay":

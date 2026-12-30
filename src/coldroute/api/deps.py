@@ -324,6 +324,14 @@ def check_idempotent_replay(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        # Issue 27: honor api_receipts expiry; remove expired row rather than replaying stale receipt.
+        now = db_now(db)
+        exp = existing.expires_at
+        exp_utc = exp.replace(tzinfo=dt.UTC) if exp.tzinfo is None else exp.astimezone(dt.UTC)
+        if exp_utc <= now:
+            db.delete(existing)
+            db.flush()
+            return digest, None
         if existing.request_digest != digest:
             raise HTTPException(
                 status_code=409,

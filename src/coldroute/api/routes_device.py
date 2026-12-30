@@ -77,6 +77,7 @@ async def post_reading(
         raise raise_service_http(exc) from exc
 
     db.commit()
+    request.state.reading_trace = result.trace_id
     response.status_code = result.http_status
     return {
         "receipt_id": str(result.receipt_id),
@@ -142,5 +143,5 @@ def get_trip_receipt(
         "trip_id": str(trip.id),
         "highest_contiguous_seq": highest_contiguous_received_seq(db, trip.id),
         "highest_received_seq": int(highest_seq),
-        "missing_ranges": missing_ranges_for_trip(db, trip.id),
+        "missing_ranges": missing_ranges_for_trip(db, trip.id, final_seq=trip.final_seq),
     }

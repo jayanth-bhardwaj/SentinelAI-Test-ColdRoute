@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from dataclasses import dataclass
-from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +35,7 @@ from coldroute.storage.models import (
     User,
     WorkOutbox,
 )
+from coldroute.telemetry.events import enqueue
 
 
 class ServiceError(Exception):
@@ -913,6 +913,21 @@ def drain_ready(
                 now=now,
             )
             emitted.append(dec)
+        code = "reading_evaluated"
+        if step_decisions:
+            decision = step_decisions[-1]
+            code = (
+                f"temp_{decision.direction}_open"
+                if decision.kind == "temp_open"
+                else decision.kind
+            )
+        enqueue(
+            session, "rules", "log",
+            trace_id=row.trace_id,
+            level="warning" if code.endswith("_open") else "info",
+            category="availability",
+            code=code,
+        )
         row.processed_at = now
         row.disposition = "evaluated"
         processed += 1
@@ -1217,8 +1232,31 @@ def skip_gap(
     return gap
 
 
-def missing_ranges_for_trip(session: Session, trip_id: uuid.UUID) -> list[dict[str, int]]:
-    """Compute missing sequence intervals between 1 and the highest received sequence."""
+def trip_effective_contact_time(
+    trip: Trip, device: Device | None
+) -> dt.datetime | None:
+    """Bound contact time below by the current trip's dispatch time (Issue 04)."""
+    if trip.started_at is None:
+        return device.last_contact_at.astimezone(dt.UTC) if device and device.last_contact_at else None
+    started_utc = (
+        trip.started_at.replace(tzinfo=dt.UTC)
+        if trip.started_at.tzinfo is None
+        else trip.started_at.astimezone(dt.UTC)
+    )
+    if device is None or device.last_contact_at is None:
+        return started_utc
+    last_utc = (
+        device.last_contact_at.replace(tzinfo=dt.UTC)
+        if device.last_contact_at.tzinfo is None
+        else device.last_contact_at.astimezone(dt.UTC)
+    )
+    return max(last_utc, started_utc)
+
+
+def missing_ranges_for_trip(
+    session: Session, trip_id: uuid.UUID, final_seq: int | None = None
+) -> list[dict[str, int]]:
+    """Compute missing sequence intervals from 1 through max(received, final_seq)."""
     seqs = (
         session.execute(
             select(Reading.seq)
@@ -1228,8 +1266,6 @@ def missing_ranges_for_trip(session: Session, trip_id: uuid.UUID) -> list[dict[s
         .scalars()
         .all()
     )
-    if not seqs:
-        return []
     ranges: list[dict[str, int]] = []
     expected = 1
     for s in seqs:
@@ -1237,6 +1273,8 @@ def missing_ranges_for_trip(session: Session, trip_id: uuid.UUID) -> list[dict[s
         if s_int > expected:
             ranges.append({"from_seq": expected, "to_seq": s_int - 1})
         expected = s_int + 1
+    if final_seq is not None and final_seq >= expected:
+        ranges.append({"from_seq": expected, "to_seq": int(final_seq)})
     return ranges
 
 
@@ -1257,34 +1295,3 @@ def highest_contiguous_received_seq(session: Session, trip_id: uuid.UUID) -> int
         elif int(s) > contig + 1:
             break
     return contig
-
-
-def enqueue_telemetry_event(
-    session: Session,
-    *,
-    service_name: str,
-    event_id: str,
-    payload: dict[str, Any],
-    now: dt.datetime | None = None,
-) -> None:
-    """Best-effort enqueue into telemetry_outbox without affecting business commits."""
-    from coldroute.config import get_settings
-
-    settings = get_settings()
-    if not settings.telemetry_enabled:
-        return
-    try:
-        ts = now or db_now(session)
-        session.add(
-            __import__("coldroute.storage.models", fromlist=["TelemetryOutbox"]).TelemetryOutbox(
-                service_name=service_name,
-                event_id=event_id,
-                payload=payload,
-                status="pending",
-                attempts=0,
-                due_at=ts,
-            )
-        )
-    except Exception:
-        # Telemetry must never fail business processing
-        pass
