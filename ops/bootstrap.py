@@ -106,6 +106,10 @@ def _generate_certs_with_cryptography(secrets_dir: Path) -> None:
             .not_valid_after(now + datetime.timedelta(days=365))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
                 x509.KeyUsage(
                     digital_signature=True,
                     content_commitment=False,
@@ -161,6 +165,14 @@ def _generate_certs_with_cryptography(secrets_dir: Path) -> None:
             .add_extension(san, critical=False)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(srv_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
                 x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
                 critical=False,
             )
@@ -206,6 +218,10 @@ def _generate_certs_with_openssl(secrets_dir: Path, openssl_bin: str) -> None:
                 "basicConstraints=critical,CA:TRUE,pathlen:0",
                 "-addext",
                 "keyUsage=critical,keyCertSign,cRLSign,digitalSignature",
+                "-addext",
+                "subjectKeyIdentifier=hash",
+                "-addext",
+                "authorityKeyIdentifier=keyid:always,issuer",
             ],
             check=True,
             capture_output=True,
@@ -217,6 +233,8 @@ def _generate_certs_with_openssl(secrets_dir: Path, openssl_bin: str) -> None:
             "basicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature,keyEncipherment\n"
             "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
             "subjectAltName=DNS:localhost,DNS:gateway,IP:127.0.0.1,IP:::1\n",
             encoding="utf-8",
             newline="\n",
