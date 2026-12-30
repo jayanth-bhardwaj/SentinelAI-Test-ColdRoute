@@ -1,0 +1,65 @@
+name: ColdRoute CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.11.14"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python dependencies (locked)
+        run: uv sync --frozen --extra dev
+      - name: Lint and typecheck Python
+        run: |
+          uv run ruff check src edge tests ops
+          uv run mypy src edge
+      - name: Run unit and contract tests
+        run: uv run pytest tests/unit
+      - name: Frontend typecheck, unit tests, and build
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+  smoke:
+    runs-on: ubuntu-latest
+    needs: static-and-unit
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap isolated CI project
+        run: python3 ops/bootstrap.py --profile verify --project coldroute-ci --gateway-port 8448 --mailpit-port 8028
+      - name: Build and start stack
+        run: |
+          export COLDROUTE_GATEWAY_PORT=8448
+          export COLDROUTE_MAILPIT_PORT=8028
+          docker compose -p coldroute-ci build
+          docker compose -p coldroute-ci up -d --wait db broker mailpit
+          docker compose -p coldroute-ci run --rm setup migrate
+          docker compose -p coldroute-ci run --rm setup seed
+          docker compose -p coldroute-ci run --rm setup seed
+          docker compose -p coldroute-ci up -d --wait api gateway relay scheduler notifier
+          docker compose -p coldroute-ci up -d --wait --scale rules=2 rules
+      - name: Run acceptance matrix (A01-A10 + F01 + smoke)
+        run: |
+          pip install httpx
+          python3 tests/drills/verify_runner.py --project coldroute-ci --gateway-port 8448 --mailpit-port 8028 --out ci-results.json
+      - name: Capture status on failure and tear down only CI project
+        if: always()
+        run: |
+          docker compose -p coldroute-ci ps || true
+          docker compose -p coldroute-ci down -v --remove-orphans || true
