@@ -1,0 +1,10 @@
+{
+  "events": [
+    {
+      "kind": "metric",
+      "event_id": "age-001",
+      "timestamp": 1780304442,
+      "value": 37
+    }
+  ]
+}

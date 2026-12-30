@@ -1,0 +1,12 @@
+{
+  "events": [
+    {
+      "kind": "security",
+      "event_id": "sec-001",
+      "timestamp": 1780304443,
+      "event": "access_denied",
+      "actor": "op_c42",
+      "zone": "fleet_console"
+    }
+  ]
+}

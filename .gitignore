@@ -1,0 +1,53 @@
+# Generated secrets, certificates, and runtime state
+.secrets/
+.coldroute/
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Local databases and volumes
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+
+# Logs, caches, and test artifacts
+raw-logs/
+logs/
+test-results/
+playwright-report/
+blob-report/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Node / frontend
+node_modules/
+apps/web/node_modules/
+apps/web/dist/
+apps/web/test-results/
+apps/web/playwright-report/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Keep user-provided archives/PDF untouched locally (do not commit large binary packs)
+ColdRoute-Blueprint.pdf
+ColdRoute-Developer-Pack.zip

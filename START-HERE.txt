@@ -1,0 +1,26 @@
+COLDROUTE  /  PROJECT 3 OF 3
+Local developer handoff
+
+Unzip this pack in a new project directory. Open that directory in your coding assistant and paste the prompt below. Keep the PDF for reading and the Markdown for searching. The example fixtures contain no live credentials. The project has yet to be implemented.
+
+---------- COPY FROM HERE ----------
+
+Act as the lead engineer implementing ColdRoute, the third and final application for testing SentinelAI. Read ColdRoute-Blueprint.md in full. Use the PDF diagrams and fixtures in this folder. Treat the blueprint as the proposed specification. Build an independently usable private staging application with a real browser UI, a persistent offline recorder, PostgreSQL, RabbitMQ, actual worker processes and test email.
+
+Work only in this new ColdRoute directory. Check existing files and Git status before editing. Preserve user files. Never modify SentinelAI, the store, Relay Desk or their containers, ports or data. Default to a local Git repository on main. Do not publish or push without authorization. No external messaging, public hosting, live vehicle access, production data, AI integration or long-running trial.
+
+Implement sections 20 to 23 in milestone order. Start by writing a concise implementation checklist and identifying startup or platform blockers. Proceed with coding, tests and documentation in the same session. If a step is blocked, finish independent local steps and record the blocker. Use small, reviewable commits and keep a status file that another developer can resume from. No fabricated live results or placeholder dashboard numbers.
+
+1. Set up the stack, pinned lockfiles, strict configuration, health checks, migrations, staging guard and repeatable seed. Ensure the page 21 commands work from a fresh clone on Windows PowerShell. Use project-specific secrets and persistent volumes. Keep database and queue ports internal. Document a safe stop command.
+2. Implement named accounts, server-side scope enforcement, trip planning, exclusive assignments, state transitions and operator UI. Test two competing dispatchers and cross-depot denial.
+3. Implement SQLite recording and the real HTTPS upload path. Persist every sample before upload and keep identity stable on retries. Include deterministic fixture mode and a documented adapter for future real readings. Test a restart while disconnected. Use immutable receipts and enforce sequence uniqueness in PostgreSQL.
+4. Deliver outbox publication with mandatory routing and confirmations, two competing consumers, transactional inbox, ordered cursor, gap handling and bounded retries. Check both sides of the database commit boundary. Park invalid work in an inspectable queue.
+5. Use the example in fixtures/trip-104.json as a golden test. Verify recovery, contact loss, acknowledgement, escalation, closure, history, job deduplication and a Mailpit message matched by job ID. Test late data and irreversible skip decisions explicitly.
+6. Finish the responsive application, chart and table alternatives, status labels, accessible controls, administrative workflows and safe CSV export. Include desktop and mobile Playwright coverage.
+7. Build the opt-in monitoring profile. Load a different service key from a read-only file for each feed. Keep the sender independent of business delivery. Use fixtures/telemetry and the contract in sections 17 to 19. Substitute current time and fresh IDs only for new live events. Never send raw sample bodies or personal information. Use a local test receiver in CI. If authorized HTTPS settings and keys are missing, leave live export disabled and explicitly report it as unverified.
+8. Run the functional cases and safe recovery drills in a fresh isolated Compose project named coldroute-verify. Scope any interruption or fault to those fixtures. Keep staging and other project volumes intact. Run short trials including forced probe-session expiry. Provide the 24-hour runner and documentation without starting that trial. Implement the baseline and burst tests with explicit opt-in switches for load.
+9. Update acceptance.csv or copy it to sanitized results with actual measurements. Include exact commands, versions, git commit, status per case, operational gaps, recovery observations and resource peaks. Provide the output of the short smoke checks, disk and CPU needs, setup steps and how to start or stop the stack. Keep raw logs and secrets private.
+
+Finish with a clear account of implemented features, verified results, skipped checks, unresolved risks and the next action.
+
+---------- END PROMPT ----------

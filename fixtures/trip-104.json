@@ -1,0 +1,87 @@
+{
+  "use": "Isolated rule and API tests with a fixed clock. For live use, replace trip ID and shift all times together.",
+  "cursor_before": 40,
+  "low_mc": 2000,
+  "high_mc": 8000,
+  "interval_seconds": 10,
+  "samples": [
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 41,
+      "observed_at": "2026-06-01T09:00:00Z",
+      "temp_mc": 5200
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 42,
+      "observed_at": "2026-06-01T09:00:10Z",
+      "temp_mc": 8000
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 43,
+      "observed_at": "2026-06-01T09:00:20Z",
+      "temp_mc": 8400
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 44,
+      "observed_at": "2026-06-01T09:00:30Z",
+      "temp_mc": 9100
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 45,
+      "observed_at": "2026-06-01T09:00:40Z",
+      "temp_mc": 9400
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 46,
+      "observed_at": "2026-06-01T09:00:50Z",
+      "temp_mc": 9200
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 47,
+      "observed_at": "2026-06-01T09:01:00Z",
+      "temp_mc": 7500
+    },
+    {
+      "schema": 1,
+      "trip_id": "72843a82-b3cb-4c48-8ac3-f7171d289e46",
+      "seq": 48,
+      "observed_at": "2026-06-01T09:01:10Z",
+      "temp_mc": 6900
+    }
+  ],
+  "arrival_order": [
+    41,
+    42,
+    43,
+    45,
+    44,
+    44,
+    46,
+    47,
+    48
+  ],
+  "expected": {
+    "unique_samples": 8,
+    "duplicate_receipts": 1,
+    "temperature_incidents": 1,
+    "first_bad_seq": 43,
+    "detected_seq": 45,
+    "recovered_seq": 48,
+    "peak_mc": 9400,
+    "initial_jobs_per_recipient": 1,
+    "through_seq": 48
+  }
+}

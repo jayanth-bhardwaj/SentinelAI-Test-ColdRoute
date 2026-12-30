@@ -1,0 +1,13 @@
+{
+  "events": [
+    {
+      "kind": "log",
+      "event_id": "rule-45",
+      "timestamp": 1780304441,
+      "trace_id": "5f811a9dc08e4be9aa832623348d71d2",
+      "level": "warning",
+      "category": "availability",
+      "code": "temp_high_open"
+    }
+  ]
+}

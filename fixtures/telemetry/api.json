@@ -1,0 +1,15 @@
+{
+  "events": [
+    {
+      "kind": "request",
+      "event_id": "req-45",
+      "timestamp": 1780304440,
+      "trace_id": "5f811a9dc08e4be9aa832623348d71d2",
+      "span_id": "a45",
+      "method": "POST",
+      "route": "/v1/device/readings",
+      "status": 201,
+      "latency_ms": 24.6
+    }
+  ]
+}

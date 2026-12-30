@@ -1,0 +1,327 @@
+services:
+  db:
+    image: postgres:17-alpine
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/db.env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/postgres_init.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d $${POSTGRES_DB:-coldroute_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  broker:
+    image: rabbitmq:4.0-management-alpine
+    volumes:
+      - broker_data:/var/lib/rabbitmq
+      - ./ops/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/rabbitmq_definitions.json:/etc/rabbitmq/definitions.json:ro
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "127.0.0.1:${COLDROUTE_MAILPIT_PORT:-8027}:8025"
+    environment:
+      MP_SMTP_BIND_ADDR: "0.0.0.0:1025"
+      MP_UI_BIND_ADDR: "0.0.0.0:8025"
+      MP_MAX_MESSAGES: "5000"
+    networks:
+      - internal
+      - frontend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8025/api/v1/info"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  setup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/setup.env
+    volumes:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/seed_passwords.json:/run/coldroute/seed_passwords.json:ro
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/device_secrets.json:/run/coldroute/device_secrets.json:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - setup
+    entrypoint: ["python", "-m", "coldroute.cli"]
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["api"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/api.env
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - frontend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).read()"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    image: coldroute-gateway:${COLDROUTE_IMAGE_TAG:-local}
+    ports:
+      - "127.0.0.1:${COLDROUTE_GATEWAY_PORT:-8447}:8447"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/server.crt:/etc/caddy/certs/server.crt:ro
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/server.key:/etc/caddy/certs/server.key:ro
+      - caddy_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8447/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  relay:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["relay"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/relay.env
+    depends_on:
+      db:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  rules:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["rules"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/rules.env
+    depends_on:
+      db:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  scheduler:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["scheduler"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/scheduler.env
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  notifier:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["notifier"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/notifier.env
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  edge:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["edge"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/edge.env
+    volumes:
+      - edge_data:/data/edge
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/ca.crt:/run/coldroute/ca.crt:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks:
+      - frontend
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - demo
+    restart: unless-stopped
+
+  telemetry-sender:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["telemetry-sender"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry.env
+    environment:
+      COLDROUTE_TELEMETRY_ENABLED: "${COLDROUTE_TELEMETRY_ENABLED:-false}"
+      COLDROUTE_TELEMETRY_ENDPOINT: "${COLDROUTE_TELEMETRY_ENDPOINT:-}"
+      COLDROUTE_TELEMETRY_CA_FILE: "${COLDROUTE_TELEMETRY_CA_FILE:-/run/telemetry_ca/ca.crt}"
+    volumes:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry_keys:/run/telemetry_keys:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - monitoring_out
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - monitoring
+    restart: unless-stopped
+
+  telemetry-sampler:
+    image: coldroute-app:${COLDROUTE_IMAGE_TAG:-local}
+    command: ["telemetry-sampler"]
+    env_file:
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/common.env
+      - ./.secrets/${COMPOSE_PROJECT_NAME:-coldroute-dev}/telemetry.env
+    depends_on:
+      db:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    networks:
+      - internal
+    stop_grace_period: 20s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - monitoring
+    restart: unless-stopped
+
+networks:
+  internal:
+    internal: true
+  frontend:
+    driver: bridge
+  monitoring_out:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  broker_data:
+  edge_data:
+  caddy_data:
